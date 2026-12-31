@@ -307,3 +307,38 @@ def test_bgp_neighbor_description_injection(run_cmd):
         if any('description' in arg for arg in cmd):
             assert any(injection_payload in arg for arg in cmd), \
                 "injection payload not found as literal arg: {}".format(cmd)
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_startup_replay_creates_peer_group_and_interface_neighbors(run_cmd):
+    """Create peer-groups and interface neighbors in FRR before setting attributes."""
+    from frrcfgd.frrcfgd import BGPConfigDaemon, ExtConfigDBConnector
+
+    rows = {
+        'DEVICE_METADATA': {'localhost': {'docker_routing_config_mode': 'unified',
+                                          'use_template_render_for_restore': 'false'}},
+        'BGP_GLOBALS': {'default': {'local_asn': '65100'}},
+        'BGP_PEER_GROUP': {('default', 'PG_V6'): {'peer_type': 'external'}},
+        'BGP_NEIGHBOR': {('default', 'Ethernet0'): {'peer_group_name': 'PG_V6'},
+                         ('default', 'Ethernet4'): {'asn': '65002'}},
+    }
+    reads = {
+        'get_table': lambda self, table: rows.get(table, {}),
+        'get_entry': lambda self, table, key: rows.get(table, {}).get(key, {}),
+        'serialize_key': lambda self, key: '|'.join(key) if isinstance(key, tuple) else key,
+    }
+    run_cmd.return_value = True
+    with patch.multiple(ExtConfigDBConnector, create=True, **reads):
+        BGPConfigDaemon()
+
+    # Reapplying a peer-group may replay its members. Check the first occurrence of each command.
+    sent = [call.args[1][-1] for call in run_cmd.call_args_list]
+    assert list(dict.fromkeys(cmd for cmd in sent if cmd.startswith('neighbor '))) == [
+        'neighbor PG_V6 peer-group',
+        'neighbor PG_V6 remote-as external',
+        'neighbor Ethernet0 interface',
+        'neighbor Ethernet0 peer-group PG_V6',
+        'neighbor Ethernet4 interface',
+        'neighbor Ethernet4 remote-as 65002',
+    ]
